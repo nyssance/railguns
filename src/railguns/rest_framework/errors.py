@@ -5,26 +5,14 @@
     {"code": "insufficient_balance", "detail": "余额不足"}
     {"code": "invalid", "detail": "...", "fields": [{"loc": ["email"], "msg": "...", "type": "invalid"}]}
 
-code 给程序判断, detail 给人看, fields 只在有字段错误时出现. 不要在 services 里拼响应或抛 HTTPException,
+code 给程序判断, detail 给人看, fields 只在有字段错误时出现. 不要在 services 里拼响应或抛 HttpError,
 业务代码不应该知道自己是被接口调用的.
 
 Django 的 ValidationError (full_clean() 抛出的) 不用转换, 经过 run 时就是 400, 带 fields.
 要自己的 code 时: raise BusinessError.from_validation(exc, code="invalid_account").
 """
 
-import logging
-
 from django.core.exceptions import NON_FIELD_ERRORS, ValidationError
-
-logger = logging.getLogger("django.request")
-
-
-def report(name: str) -> None:
-    """把正在处理的异常记到 django.request 日志, 管理员告警邮件走的就是这个日志. 在 except 里调用.
-
-    Bolt 自己处理未捕获的异常时不经过 Django 的请求日志, 不记的话线上出 500 没有人会收到通知.
-    """
-    logger.error("Internal Server Error: %s", name, exc_info=True, extra={"status_code": 500})
 
 
 def field_errors(exc: ValidationError) -> list[dict]:
@@ -71,6 +59,13 @@ class BusinessError(Exception):
 
         """
         return cls("; ".join(exc.messages), code, fields=field_errors(exc))
+
+
+class NotAuthenticated(BusinessError):
+    """没有登录, 或者令牌里的用户已删除或停用."""
+
+    status_code = 401
+    code = "not_authenticated"
 
 
 class NotFound(BusinessError):

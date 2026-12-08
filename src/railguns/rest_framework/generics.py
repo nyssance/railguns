@@ -1,516 +1,586 @@
-"""资源接口: 增, 查, 改.
+"""资源接口: 声明, 不写. 选五个类之一, 写上模型, 其余由模型推导; 只写例外.
 
-五个类, 每个类对应固定的几条路由, 没有别的写法: CreateAPI, ListAPI, ListCreateAPI, RetrieveAPI, RetrieveUpdateAPI.
-
-    @api.viewset("/articles", auth=AUTH, guards=[AllowAny()], tags=["articles"])
+    @api.viewset("/articles")
     class ArticleList(ListCreateAPI):
         model = Article
-        serializer_class = ArticleSerializer   # 响应, Pydantic 模型
-        input_class = ArticleInput             # 请求体, Pydantic 模型. 有写入动作的类必须声明
-        filterset_fields = ("score",)
 
-约定:
+例外各写一行 (名字和 architect 的 Endpoint 表一样):
 
-- 处理函数是同步的, 数据访问就是 Django 的 ORM: 默认值, 信号, save(), auto_now, db_default 都照常生效.
-  引擎默认在它的线程池里执行同步的处理函数, 一个请求一次线程切换, 查询和响应都在这个线程里.
-- 响应里只有 serializer_class 声明的字段, 每个都是列或计算字段. 模型之间不用外键, 没有关联.
-  请求体里只有 input_class 声明的字段能写进模型,
-  主键和所有者字段不允许出现在 input_class 里, 所以请求体改不了它们.
-- 写入默认要求登录, 在 Rust 里拦截, 未登录的请求不进 Python.
-- 创建支持 Idempotency-Key: 带同一个键重试, 只创建一次 (见 idempotency).
+    fields = [...] / exclude = [...]    响应的列, 都不写时去掉 updated_time 和 is_active
+    read_only_fields = ["score"]         请求体里没有的列
+    filter_fields = ["score"]            列表的筛选参数, 类型来自模型. 范围写 列=Number / Date / DateTime:
+                                         "score=Number" 是 min_score 和 max_score, "created_time=DateTime"
+                                         是 created_time_after 和 created_time_before (都包含边界)
+    ordering_fields = ["-score"]         列表的固定顺序 (前面加 - 是倒序), 不写时是模型的 Meta.ordering
+    permissions = [IsAuthenticated()]    替换默认的权限: has_permission 进入前检查, has_object_permission
+                                         取到对象后检查; 未登录没通过是 401, 已登录是 403
+    schema = ArticleOut                  带不是列的字段的响应 (railguns.schemas.ModelSchema), 模型取自它的 Meta
+
+请求体由响应推导: 能编辑的列, 去掉主键, 自动生成的列 (auto_now), 所有者, read_only_fields
+和不是列的字段. 部分更新 (PATCH) 是同样的字段, 都可以不传, 约束不变. 有数据库默认值 (db_default) 的列可以不传:
+创建时用数据库的默认值, PUT 时保持原值. 保存之前做 Django 的模型校验 (full_clean, 不查库), 没通过是 422.
+
+约定来自模型: 有 is_active 的模型, 读只看启用的行; 有所有者列 (user_id, username, user_avatar) 的模型,
+创建时由登录的用户填写. 默认的权限 (permissions.model_default): 不登录能读; 有 user_id 列的模型登录就能创建,
+只有所有者能改; 没有 user_id 列的模型创建和修改要 Django 的模型权限 (add_ / change_).
+创建支持 Idempotency-Key: 带同一个键重试, 只创建一次 (见 idempotency).
 """
 
 import re
+from copy import deepcopy
 from inspect import Parameter, Signature
-from typing import Any, ClassVar, Literal, cast, get_args
-lazy from collections.abc import Callable
+from types import GenericAlias
+from typing import Annotated, Any, ClassVar
+lazy from collections.abc import Callable, Sequence
+lazy from datetime import datetime
 
-from django.contrib.auth.models import AnonymousUser
-from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
+from django.apps import apps
+from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError, connections, router
-from django.db.models import IntegerField, Model, QuerySet, UniqueConstraint
-from django_filters.filterset import FilterSet, filterset_factory
-from freeman.auth import IsAuthenticated
-from freeman.exceptions import HTTPException
-from pydantic import BaseModel, create_model
+from django.db.models import DateField, DateTimeField, DecimalField, Field, FloatField, IntegerField, Model, QuerySet
+from django.db.models.fields import NOT_PROVIDED
+from django.utils import timezone
+from ninja import FilterLookup, FilterSchema, Query
+from ninja.errors import ValidationError as NinjaValidationError
+from ninja.pagination import paginate
+from pydantic import AfterValidator, BaseModel, create_model
 from pydantic.fields import FieldInfo
-lazy from django.contrib.auth.base_user import AbstractBaseUser
-lazy from freeman import BoltAPI
-lazy from freeman.request import Request
+lazy from django.http import HttpRequest
 
-from railguns.django.db._introspect import options
+from railguns.django.db._introspect import default_manager, options
+from railguns.schemas import ModelSchema, column, column_names, model_schema, schema_field
+lazy from railguns import auth
+lazy from railguns.auth import get_user
+lazy from railguns.endpoints import Routes, join
 
-from . import idempotency, pagination
-from .actions import http_error
-from .errors import Conflict, report
-from .pagination import Page, Pagination, invalid_page
-from .permissions import get_user_id
+from . import idempotency
+from .errors import Conflict, NotFound, field_errors
+from .pagination import Page, Pagination
+from .permissions import SAFE_METHODS, check, deny, model_default
 
-PAGE_SIZE, MAX_PAGE_SIZE = pagination.PAGE_SIZE, pagination.MAX_PAGE_SIZE  # 移到了 pagination, 这里仍可导入
 OWNER_FIELDS = ("user_id", "username", "user_avatar")
-WRITE_ACTIONS = ("create", "update", "partial_update")
-BODY_ACTIONS = ("create", "update", "partial_update")  # 有请求体的动作
-# 动作 -> (请求方法, 是否作用于单个对象)
-ACTIONS = {
-    "list": ("get", False),
-    "create": ("post", False),
-    "retrieve": ("get", True),
-    "update": ("put", True),
-    "partial_update": ("patch", True),
+WRITES = ("create", "update", "partial_update")
+ROUTES = {  # 动作 -> (请求方法, 是否作用于一个对象)
+    "list": ("GET", False),
+    "create": ("POST", False),
+    "retrieve": ("GET", True),
+    "update": ("PUT", True),
+    "partial_update": ("PATCH", True),
 }
-PAGES: dict[str, type[BaseModel]] = {}  # 每个响应模型一个分页类型
-FILTERSETS: dict[type, type[FilterSet] | None] = {}  # 每个视图类的 filterset 类
-UNIQUE: dict[tuple[type, str], dict[str, list[str]]] = {}  # (模型, 数据库别名) -> 唯一约束名 -> 字段名
+RANGES = {  # 范围筛选的写法 -> 两个参数名 (>=, <=), 和 architect 生成的 django-filter 一样
+    "Number": ("min_{}", "max_{}"),
+    "Date": ("{}_after", "{}_before"),
+    "DateTime": ("{}_after", "{}_before"),
+}
+# (数据库, 表) -> 约束名 -> 字段名, 见 constraints. 每个进程只查一次: 进程运行中改了约束, 重启之前 fields 不准
+CONSTRAINTS: dict[tuple[str, str], dict[str, list[str]]] = {}
+SCHEMAS: dict[str, tuple[object, type[BaseModel]]] = {}  # 接口定义里的名字 -> (声明, 模型). 一个名字只对应一种声明
 
 
-def names_model(annotation: object) -> bool:
-    """类型里有没有 Pydantic 模型.
-
-    Returns:
-        有没有.
-
-    """
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return True
-    return any(names_model(arg) for arg in get_args(annotation))
-
-
-def not_a_user() -> HTTPException:
-    """令牌有效, 但用户已删除或停用.
+def app_label(module: str) -> str:
+    """模块所在应用的 label. 不在应用里时用模块的第一段.
 
     Returns:
-        401 的异常.
+        label.
 
     """
-    return HTTPException(status_code=401, detail={"code": "not_authenticated", "detail": "用户不存在或已停用。"})
+    config = apps.get_containing_app_config(module)
+    return config.label if config is not None else module.partition(".")[0]
 
 
-def unique_constraints(model: type[Model], alias: str) -> dict[str, list[str]]:
-    """模型的唯一约束名 -> 字段名: 主键, unique=True 的字段, unique_together, 带 fields 的 UniqueConstraint.
+def named(key: object, names: tuple[str, ...], build: Callable[[str], type[BaseModel]], app: str) -> type[BaseModel]:
+    """同样的声明用同一个模型. 名字被别的声明用了, 换下一个: names, 再是加上应用名的 (BlogTitlePage), 最后加数字.
 
-    名字和建表时一样算: 写在列上的 UNIQUE 由 PostgreSQL 命名 (表_列_key), 其余由 Django 命名.
-    超过 63 个字符时 PostgreSQL 截断, 也一并记下. 按表达式的 UniqueConstraint 没有字段.
+    ninja 合并各个接口的定义时同名的模型会互相覆盖, 所以接口定义里一个名字只对应一种声明.
+    开发者写的类同名时由 endpoints.API.check_names 在启动时报错.
+
+    Returns:
+        模型.
+
+    """
+    prefix = "".join(part.capitalize() for part in app.split("_"))  # 应用的 label: blog -> Blog, my_shop -> MyShop
+    candidates: tuple[str, ...] = (*names, *(f"{prefix}{name}" for name in names))
+    number = 1
+    while True:
+        for name in candidates:
+            if name not in SCHEMAS:
+                SCHEMAS[name] = (key, build(name))
+            if SCHEMAS[name][0] == key:
+                return SCHEMAS[name][1]
+        number += 1
+        candidates = (f"{prefix}{names[-1]}{number}",)
+
+
+def paged(output: type[BaseModel]) -> type[BaseModel]:
+    """output 的列表的响应, 接口定义里叫 ArticlePage. 资源接口的列表和 @paginate 的业务接口共用 (endpoints.page_name).
+
+    Returns:
+        分页的模型.
+
+    """
+    return named(
+        ("page", output),
+        (f"{output.__name__}Page",),
+        lambda n: type(
+            n, (Page,), {"__module__": __name__, "__annotations__": {"results": GenericAlias(list, output)}}
+        ),
+        app_label(output.__module__),
+    )
+
+
+def constraints(model: type[Model], *, refresh: bool = False) -> dict[str, list[str]]:
+    """表的约束名 -> 字段名, 每个进程每张表在第一次写之前内省一次. 写失败之后事务不能再查询, 所以要事先查好.
+
+    refresh 时重新内省 (进程启动之后迁移加了约束, 见 violation). 这时请求的事务已经不能查询,
+    用同一个库的另一个连接 (配了连接池时从池里借), 用完关掉.
 
     Returns:
         约束名 -> 字段名.
 
     """
-    if (model, alias) in UNIQUE:
-        return UNIQUE[model, alias]
-    opts = options(model)
-    connection = connections[alias]
-    editor = connection.SchemaEditorClass(connection)
-    table, found = opts.db_table, {}
-    for field in opts.local_concrete_fields:
-        if field.primary_key:
-            found[f"{table}_pkey"] = [field.name]
-        elif field.unique:
-            django_name = editor._create_index_name(table, [field.column], suffix="_uniq")
-            for name in (f"{table}_{field.column}_key", django_name):
-                found[name] = [field.name]
-    for names in opts.unique_together:
-        columns = [opts.get_field(name).column for name in names]
-        found[editor._create_index_name(table, columns, suffix="_uniq")] = list(names)
-    for constraint in opts.constraints:
-        if isinstance(constraint, UniqueConstraint):
-            found[constraint.name] = list(constraint.fields)
-    found |= {name[: connection.ops.max_name_length()]: fields for name, fields in found.items()}
-    UNIQUE[model, alias] = found
-    return found
+    opts, alias = options(model), router.db_for_write(model)
+    if refresh or (alias, opts.db_table) not in CONSTRAINTS:
+        connection = connections[alias].copy() if refresh else connections[alias]
+        try:
+            with connection.cursor() as cursor:
+                found = connection.introspection.get_constraints(cursor, opts.db_table)
+        finally:
+            if refresh:
+                connection.close()
+        names = {field.column: field.name for field in opts.local_concrete_fields}
+        CONSTRAINTS[alias, opts.db_table] = {
+            name: [names.get(c, c) for c in constraint["columns"] or ()] for name, constraint in found.items()
+        }
+    return CONSTRAINTS[alias, opts.db_table]
 
 
-def conflict(model: type[Model], exc: IntegrityError) -> HTTPException | None:
-    """违反唯一约束 (SQLSTATE 23505) 是 409, code 是 conflict, 认得出约束时 fields 里是它的字段.
+def violation(model: type[Model] | None, exc: IntegrityError) -> Exception | None:
+    """违反唯一约束 (SQLSTATE 23505) 是 409, 检查约束 (23514) 是 422 (detail 里有约束名), fields 里是约束的字段.
 
-    其他完整性错误 (非空, 检查约束等) 返回 None, 照旧抛出.
+    其他完整性错误返回 None. 约束名来自数据库的错误, 它的字段来自 constraints;
+    不认识的约束名 (进程启动之后加的) 重新内省一次, 还不认识就没有字段.
+    提交时才违反的 (延迟检查的约束, 见 endpoints.atomic) 不知道是哪个模型 (None), fields 为空.
 
     Returns:
-        409 的异常, 或者 None.
+        409 或 422 的异常, 或者 None.
 
     """
     cause = exc.__cause__
-    if getattr(cause, "sqlstate", None) != "23505":
+    state = getattr(cause, "sqlstate", None)
+    if state not in {"23505", "23514"}:
         return None
-    constraint = cause.diag.constraint_name
-    fields = unique_constraints(model, router.db_for_write(model)).get(constraint or "", [])
-    errors = [{"loc": [name], "msg": "这个值已经存在。", "type": "unique"} for name in fields]
-    return http_error(Conflict("已经存在相同的记录。", fields=errors))
+    name = getattr(getattr(cause, "diag", None), "constraint_name", None) or ""
+    known = constraints(model) if model is not None else {}
+    if model is not None and name not in known:
+        known = constraints(model, refresh=True)
+    fields = known.get(name, [])
+    if state == "23514":
+        msg = f"违反检查约束 {name}。"
+        errors = [{"loc": ["body", "data", f], "msg": msg, "type": "check_violation"} for f in fields]
+        return NinjaValidationError(errors or [{"loc": ["body", "data"], "msg": msg, "type": "check_violation"}])
+    errors = [{"loc": [f], "msg": "这个值已经存在。", "type": "unique"} for f in fields]
+    return Conflict("已经存在相同的记录。", fields=errors)
 
 
-def own_columns(model: type[Model]) -> set[str]:
-    names = set()
-    for field in options(model).concrete_fields:
-        names |= {field.name, field.attname}
-    return names
+def validate(obj: Model) -> None:
+    """Django 的模型校验 (字段的 validators, choices, Model.clean), 不查库: 唯一和约束交给数据库 (409).
+
+    错误和请求体的校验一样是 422, loc 是 ["body", 字段名].
+
+    Raises:
+        ValidationError: ninja 的, 没有通过 (422).
+
+    """
+    try:
+        obj.full_clean(validate_unique=False, validate_constraints=False)
+    except ValidationError as exc:
+        errors = [{**error, "loc": ["body", "data", *error["loc"]]} for error in field_errors(exc)]
+        raise NinjaValidationError(errors) from exc
+
+
+def range_kind(field: Field) -> str | None:
+    """列能做的范围筛选: Number, Date 或 DateTime, 别的类型是 None.
+
+    Returns:
+        范围筛选的写法.
+
+    """
+    if isinstance(field, DateTimeField):
+        return "DateTime"
+    if isinstance(field, DateField):
+        return "Date"
+    return "Number" if isinstance(field, IntegerField | FloatField | DecimalField) else None
+
+
+def aware(value: datetime) -> datetime:
+    """没有时区的时间按当前时区, 和 django-filter 一样.
+
+    Returns:
+        有时区的时间.
+
+    """
+    return timezone.make_aware(value) if timezone.is_naive(value) else value
+
+
+def update_fields(obj: Model, loaded: dict[str, Any] | None) -> list[str] | None:
+    """修改只保存这些列: 请求体写的 (不在 loaded 里), 和取到时不一样的 (perform_update 改的), auto_now 的.
+
+    别的列不写, 同时修改别的列的请求不会被覆盖. 覆盖了 save() 的模型也一样, 见 API.perform_update.
+
+    Returns:
+        update_fields, 或者 None (没有 loaded: 所有的列).
+
+    """
+    if loaded is None:
+        return None
+    return [
+        field.name
+        for field in options(type(obj)).concrete_fields
+        if not field.primary_key
+        and (
+            field.name not in loaded
+            or getattr(field, "auto_now", False)
+            or loaded[field.name] != getattr(obj, field.name)
+        )
+    ]
 
 
 class API:
     """五个资源类的共同部分. 不直接使用."""
 
-    model: ClassVar[type[Model]] = None
-    serializer_class: ClassVar[type[BaseModel]] = None
-    input_class: ClassVar[type[BaseModel] | None] = None
+    model: ClassVar[type[Model]]  # 没写时由 schema 的 Meta 取, 都没写时建类就报错
+    schema: ClassVar[type[ModelSchema] | None] = None
+    fields: ClassVar[Sequence[str] | None] = None
+    exclude: ClassVar[Sequence[str] | None] = None
+    read_only_fields: ClassVar[Sequence[str]] = ()
+    filter_fields: ClassVar[Sequence[str]] = ()
+    ordering_fields: ClassVar[Sequence[str]] = ()
+    permissions: ClassVar[Sequence[Any]] = ()
     actions: ClassVar[tuple[str, ...]] = ()
-    lookup_field: ClassVar[str] = "pk"
-    filterset_class: ClassVar[type[FilterSet] | None] = None
-    filterset_fields: ClassVar[tuple[str, ...]] = ()
-    ordering: ClassVar[tuple[str, ...]] = ()
-    request_permissions: ClassVar[tuple] = ()  # 进入动作前检查
-    object_permissions: ClassVar[tuple] = ()  # 取到对象后检查
-    allow_anonymous_write: ClassVar[bool] = False
+    # 由声明推导, 建类时生成
+    output: ClassVar[type[BaseModel]]
+    input: ClassVar[type[BaseModel] | None]
+    query: ClassVar[Sequence[Parameter]]
+    enforced: ClassVar[Sequence[Any]]  # permissions, 没写时是 model_default
 
-    def __init__(self, request: Request, action: str, params: dict[str, Any]) -> None:
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """声明在建类时检查并推导: 写错的声明启动就报错, 不等到请求."""
+        super().__init_subclass__(**kwargs)
+        if cls.__module__ != __name__:
+            cls.declare()
+
+    def __init__(self, request: HttpRequest, action: str, params: dict[str, Any]) -> None:
         """一次请求的一个动作. params 是路径参数."""
         self.request = request
         self.action = action
         self.params = params
-
-    # 注册
-    @classmethod
-    def register(cls, api: BoltAPI, path: str, **options: object) -> None:
-        """把这个类的每个动作注册成一条路由. 由 API.viewset 调用."""
-        cls.check()
-        for action in cls.actions:
-            method, detail = ACTIONS[action]
-            route = f"{path}/{{{cls.lookup_field}}}" if detail else path
-            route_options = dict(options)
-            if action in WRITE_ACTIONS and not cls.allow_anonymous_write:
-                route_options["guards"] = [IsAuthenticated()]
-            if action == "create":
-                route_options.setdefault("status_code", 201)
-            status_code = cast("int", route_options.get("status_code") or 200)  # 引擎路由的 status_code 是 int
-            handler = cls.as_handler(action, route, status_code)
-            getattr(api, method)(route, **route_options)(handler)
+        self.loaded: dict[str, Any] | None = None  # 修改时: 取到的行里请求体没有写的列, 见 update_fields
 
     @classmethod
-    def check(cls) -> None:
-        """类声明不符合约定时, 启动就报错.
+    def declare(cls) -> None:
+        """由声明推导响应, 请求体和列表的查询参数.
 
         Raises:
-            ImproperlyConfigured: 声明不符合约定.
+            ImproperlyConfigured: 声明有误.
 
         """
-        name = cls.__name__
-        for attribute in ("model", "serializer_class"):
-            if getattr(cls, attribute, None) is None:
-                msg = f"{name} 必须声明 {attribute}."
+        where, base = cls.__name__, cls.base_name()
+        if cls.schema is not None:
+            if cls.fields is not None or cls.exclude is not None:
+                msg = f"{where}: 字段由 schema 的 Meta 选, 不再写 fields 和 exclude."
                 raise ImproperlyConfigured(msg)
-        if not issubclass(cls.serializer_class, BaseModel):
-            msg = f"{name}.serializer_class 必须是 Pydantic 模型."
+            if not isinstance(cls.schema, type) or not issubclass(cls.schema, ModelSchema):
+                msg = f"{where}.schema 必须是 railguns.schemas.ModelSchema 的子类, 带 Meta.model."
+                raise ImproperlyConfigured(msg)
+            SCHEMAS.setdefault(cls.schema.__name__, (cls.schema, cls.schema))  # 推导的模型不用这个名字
+            cls.model, cls.output = cls.schema.Meta.model, cls.schema
+        elif getattr(cls, "model", None) is None:
+            msg = f"{where} 必须声明 model (带不是列的字段时声明 schema)."
             raise ImproperlyConfigured(msg)
-        cls.check_fields()
-        if not set(cls.actions) & set(BODY_ACTIONS):
-            return
-        input_class = cls.input_class
-        if input_class is None or not issubclass(input_class, BaseModel):
-            msg = f"{name} 有写入动作, 必须声明 input_class, 并且是 Pydantic 模型."
-            raise ImproperlyConfigured(msg)
-        opts = options(cls.model)
-        fields = set(input_class.model_fields)
-        if forbidden := {opts.pk.name, opts.pk.attname, "pk", *OWNER_FIELDS} & fields:
-            msg = f"{name}.input_class 不能有主键和所有者字段: {sorted(forbidden)}."
-            raise ImproperlyConfigured(msg)
-        if unknown := fields - own_columns(cls.model):
-            msg = f"{name}.input_class 的这些字段不是 {cls.model.__name__} 的字段: {sorted(unknown)}."
-            raise ImproperlyConfigured(msg)
+        else:
+            model, names = cls.model, tuple(column_names(cls.model, cls.fields, cls.exclude, where))
+            cls.output = named(
+                (model, names),
+                (model.__name__, base),
+                lambda n: model_schema(n, model, names),
+                options(model).app_label,
+            )
+        cls.enforced = cls.permissions or model_default(cls.model)
+        cls.input = cls.derive_input() if set(cls.actions) & set(WRITES) else None
+        cls.query = cls.query_parameters()
+        for name in cls.ordering_fields:
+            column(cls.model, name.removeprefix("-"))
 
     @classmethod
-    def check_fields(cls) -> None:
-        """serializer_class 的每个字段都是模型的列 (按名字或 attname). 计算字段 (computed_field) 不读库, 不在其中.
+    def derive_input(cls) -> type[BaseModel]:
+        """请求体: 响应里能编辑的列, 去掉主键, 自动生成的 (auto_now), 所有者和 read_only_fields.
 
-        模型之间不用外键, 资源只输出列和计算字段.
+        有数据库默认值 (db_default) 的列也在里面, 可以不传.
+
+        Returns:
+            请求体的模型.
 
         Raises:
-            ImproperlyConfigured: 有字段不是列.
+            ImproperlyConfigured: 没有可以写的列.
 
         """
-        view, model = cls.__name__, cls.model.__name__
-        columns = own_columns(cls.model)
-        for name, info in cls.serializer_class.model_fields.items():
-            if name in columns:
-                continue
-            if names_model(info.annotation):
-                msg = (
-                    f"{view}.serializer_class 的 {name} 的类型是 Pydantic 模型, 它不是 {model} 的列. "
-                    "模型之间不用外键, 资源只输出列和计算字段: 别的表的行用 id 列引用 (比如 category_id)."
-                )
-            else:
-                msg = (
-                    f"{view}.serializer_class 的 {name} 不是 {model} 的列. 字段只能是列, 或者计算字段 "
-                    "(computed_field). 模型上的 @property 改成 serializer_class 里的计算字段."
-                )
+        model = cls.model
+        read_only = {column(model, name).name for name in cls.read_only_fields}
+        columns = {field.name: field for field in options(model).concrete_fields}
+        names = tuple(
+            name
+            for name in cls.output.model_fields
+            if (field := columns.get(name)) is not None
+            and field.editable
+            and not field.primary_key
+            and name not in OWNER_FIELDS
+            and name not in read_only
+        )
+        if not names:
+            msg = f"{cls.__name__} 有写入动作, 但没有可以写的列 (都是主键, 所有者, 自动生成的或 read_only_fields)."
             raise ImproperlyConfigured(msg)
+        input_names = (f"{model.__name__}Input", f"{cls.base_name()}Input")
+        return named(
+            (model, names), input_names, lambda n: model_schema(n, model, names, output=False), options(model).app_label
+        )
 
     @classmethod
-    def as_handler(cls, action: str, route: str, status_code: int = 200) -> Callable[..., object]:
-        """动作对应的处理函数. 它的签名决定了引擎怎么取路径参数和请求体, 以及接口文档里写什么.
+    def query_parameters(cls) -> Sequence[Parameter]:
+        """列表的查询参数: filter_fields 是一个 FilterSchema.
+
+        Returns:
+            处理函数签名里的参数.
+
+        Raises:
+            ImproperlyConfigured: 范围筛选的写法和列的类型不符.
+
+        """
+        parameters = []  # 不传是 None (不筛选); 类型里不写 None, 接口定义里不是可以为 null
+        if cls.filter_fields:
+            filters = {}
+            for entry in cls.filter_fields:
+                name, _, kind = entry.partition("=")
+                field = column(cls.model, name)
+                if not kind:
+                    filters[name] = (schema_field(field)[0], FieldInfo(default=None))
+                    continue
+                if kind != range_kind(field):
+                    expected = f"写 {name}={range_kind(field)}" if range_kind(field) else "不能做范围筛选"
+                    msg = f"{cls.__name__}.filter_fields 的 {entry}: {name} 是 {type(field).__name__}, {expected}."
+                    raise ImproperlyConfigured(msg)
+                value = schema_field(field, output=True)[0]
+                if kind == "DateTime":
+                    value = Annotated[value, AfterValidator(aware)]
+                for template, lookup in zip(RANGES[kind], ("gte", "lte"), strict=True):
+                    filters[template.format(name)] = (
+                        Annotated[value, FilterLookup(f"{name}__{lookup}")],
+                        FieldInfo(default=None),
+                    )
+            schema = create_model(f"{cls.__name__}Filter", __base__=FilterSchema, **filters)
+            parameters.append(Parameter("filters", Parameter.KEYWORD_ONLY, annotation=Query[schema]))
+        return parameters
+
+    @classmethod
+    def base_name(cls) -> str:
+        return re.sub(r"(List|Detail|Create)$", "", cls.__name__) or cls.__name__
+
+    @classmethod
+    def mount(cls, api: Routes, path: str, **options: Any) -> None:
+        """把每个动作挂到 ninja 上. 由 endpoints.API.viewset 和 Router.viewset 调用. 创建是 201, 其余是 200.
+
+        有一个权限不让未登录的这个方法通过时, 认证是 auth.required: 未登录在校验参数之前就是 401; 其余是 auth.optional,
+        由权限决定. 列表用 ninja 的 @paginate (railguns 的分页), 创建支持 Idempotency-Key.
+        """
+        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", cls.base_name()).lower()
+        for action in cls.actions:
+            method, detail = ROUTES[action]
+            route = f"{path}/{{pk}}" if detail else path
+            anonymous = (p.anonymous_reads if method in SAFE_METHODS else p.anonymous_writes for p in cls.enforced)
+            api.api_operation(
+                [method],
+                route,
+                auth=auth.optional if all(anonymous) else auth.required,
+                response={"list": GenericAlias(list, cls.output), "create": {201: cls.output}}.get(action, cls.output),
+                operation_id=f"{snake}_{action}",
+                openapi_extra={"parameters": [dict(idempotency.PARAMETER)]} if action == "create" else None,
+                **options,
+            )(cls.as_view(action, route))
+
+    @classmethod
+    def as_view(cls, action: str, route: str) -> Callable[..., object]:
+        """动作的处理函数. 签名里是路径参数, 查询参数和请求体, ninja 按它取参数, 校验和写接口定义.
 
         Returns:
             处理函数.
 
         """
         parameters = [Parameter("request", Parameter.POSITIONAL_OR_KEYWORD)]
-        parameters += [
-            Parameter(name, Parameter.POSITIONAL_OR_KEYWORD, annotation=cls.path_type(name))
-            for name in re.findall(r"\{(\w+)\}", route)
-        ]
-        if action in BODY_ACTIONS:
-            body = cls.partial_input() if action == "partial_update" else cls.input_class
-            parameters.append(Parameter("data", Parameter.POSITIONAL_OR_KEYWORD, annotation=body))
-        returns = cls.page_class() if action == "list" else cls.serializer_class
-        signature = Signature(parameters, return_annotation=returns)
-        name = cls.get_operation_name(action)
+        for name in re.findall(r"\{(\w+)\}", route):
+            field = options(cls.model).pk if name == "pk" else column(cls.model, name)
+            parameters.append(Parameter(name, Parameter.KEYWORD_ONLY, annotation=schema_field(field)[0]))
+        if action == "list":
+            parameters += cls.query
+        if action in WRITES:
+            body = cls.partial() if action == "partial_update" else cls.input
+            parameters.append(Parameter("data", Parameter.KEYWORD_ONLY, annotation=body))
+        extras = {parameter.name for parameter in cls.query} | {"data"}
 
-        def handler(*args: object, **kwargs: object) -> object:
-            arguments = signature.bind(*args, **kwargs).arguments
-            data = arguments.pop("data", None)
-            view = cls(arguments.pop("request"), action, arguments)
-            try:
-                view.check_request_permissions()
-                return getattr(view, action)(*(() if data is None else (data,)))
-            except HTTPException:
-                raise
-            except Exception:
-                report(name)
-                raise
+        def view(request: HttpRequest, **params: Any) -> object:
+            arguments = {name: params.pop(name) for name in extras if name in params}
+            endpoint = cls(request, action, params)
+            check(request, cls.enforced, endpoint)
+            if action == "create" and (replayed := idempotency.replay(request)) is not None:  # 先检查权限再重放
+                return replayed
+            return getattr(endpoint, action)(**arguments)
 
-        # 引擎和 idempotency 读这些属性, 函数对象上的属性类型检查器不知道
-        handler.__signature__ = signature
-        handler.__annotations__ = {p.name: p.annotation for p in parameters if p.annotation is not Parameter.empty}
-        handler.__annotations__["return"] = returns
-        handler.__name__ = handler.__qualname__ = name
-        handler.__doc__ = cls.__doc__
-        handler.railguns_view = cls
-        handler.railguns_action = action
-        handler.railguns_idempotent = False
-        # 创建支持 Idempotency-Key: 带键时整个处理函数和键在同一个事务里, 和业务接口一样
-        return idempotency.idempotent(handler, status_code) if action == "create" else handler
+        view.__signature__ = Signature(parameters)  # ninja 读的签名
+        view.__name__ = view.__qualname__ = f"{cls.__name__}_{action}"
+        view.__doc__ = cls.__doc__
+        if action == "create":
+            idempotency.VIEWS.add(view)
+        return paginate(Pagination)(view) if action == "list" else view
 
     @classmethod
-    def path_type(cls, name: str) -> object:
-        """路径参数的类型.
-
-        模型上有 choices 的字段只能是其中的值 (Literal, 接口定义里是 enum),
-        整数字段是 int, 其余是 str. 不在 choices 里的值由引擎拒绝 (422), 不会查出一个空列表.
-
-        Returns:
-            参数的类型.
-
-        """
-        opts = options(cls.model)
-        try:
-            field = opts.pk if name == "pk" else opts.get_field(name)
-        except FieldDoesNotExist:
-            return str
-        if field.choices:
-            return Literal[*(value for value, _ in field.flatchoices)]
-        return int if isinstance(field, IntegerField) else str
-
-    @classmethod
-    def page_class(cls) -> type[BaseModel]:
-        """列表的响应类型. 起一个名字, 接口定义和客户端里就是 ArticleSerializerPage, 而不是 Page_ArticleSerializer_.
-
-        Returns:
-            分页的响应模型.
-
-        """
-        name = f"{cls.serializer_class.__name__}Page"
-        if name not in PAGES:
-            page = Page[cls.serializer_class]
-            PAGES[name] = type(name, (page,), {"__module__": cls.serializer_class.__module__})
-        return PAGES[name]
-
-    @classmethod
-    def partial_input(cls) -> type[BaseModel]:
-        """部分更新的请求体: input_class 的每个字段都可以不传. 约束和校验器不变.
+    def partial(cls) -> type[BaseModel]:
+        """部分更新的请求体: 请求体的每个字段都可以不传, 约束不变.
 
         Returns:
             请求体的模型.
 
         """
-        input_class = cast("type[BaseModel]", cls.input_class)  # 有写入动作的类 check() 时已经确认声明了
+        body = cls.input
         fields = {
-            name: (info.annotation, FieldInfo.merge_field_infos(info, default=None))
-            for name, info in input_class.model_fields.items()
+            name: (info.annotation, FieldInfo.merge_field_infos(info, default=None, default_factory=None))
+            for name, info in body.model_fields.items()
         }
-        return create_model(f"{input_class.__name__}Partial", __base__=input_class, **fields)
+        return named(
+            ("partial", body),
+            (f"{body.__name__}Partial",),
+            lambda n: create_model(n, __base__=body, __doc__=body.__doc__, **fields),
+            app_label(body.__module__),
+        )
 
-    @classmethod
-    def get_operation_name(cls, action: str) -> str:
-        """接口名: 类名去掉 List/Detail/Create 后缀转下划线, 再接动作名. ArticleList + list -> article_list.
-
-        Returns:
-            接口名.
-
-        """
-        base = re.sub(r"(List|Detail|Create|ViewSet|API)$", "", cls.__name__) or cls.__name__
-        return f"{re.sub(r"(?<!^)(?=[A-Z])", "_", base).lower()}_{action}"
-
-    @classmethod
-    def get_model(cls) -> type[Model]:
-        return cls.model
-
-    @classmethod
-    def get_filterset_class(cls) -> type[FilterSet] | None:
-        """filterset_class, 或者由 filterset_fields 生成的类. 每个视图类只生成一次.
-
-        Returns:
-            filterset 类, 没有筛选时是 None.
-
-        """
-        if cls not in FILTERSETS:
-            generated = filterset_factory(cls.model, fields=cls.filterset_fields) if cls.filterset_fields else None
-            FILTERSETS[cls] = cls.filterset_class or generated
-        return FILTERSETS[cls]
-
-    @classmethod
-    def has_field(cls, name: str) -> bool:
-        return name in own_columns(cls.model)
-
-    # 请求
-    @property
-    def method(self) -> str:
-        return self.request.method
-
-    def get_user(self) -> AbstractBaseUser | AnonymousUser | None:
-        return self.request.user if get_user_id(self.request) else AnonymousUser()
-
-    def check_request_permissions(self) -> None:
-        for permission in self.request_permissions:
-            if not permission.has_permission(self.request, self):
-                raise HTTPException(status_code=403, detail="您没有执行该操作的权限。")
-
-    def check_object_permissions(self, obj: Model) -> None:
-        for permission in self.object_permissions:
-            if not permission.has_object_permission(self.request, self, obj):
-                raise HTTPException(status_code=403, detail="您没有执行该操作的权限。")
-
-    # 查询
+    # 可以覆盖的: get_queryset, perform_create, perform_update
     def get_queryset(self) -> QuerySet:
-        """读只看启用的记录. 写能取到停用的记录, 这样所有者可以把它重新启用.
+        """读只看启用的行 (模型有 is_active 时). 写能取到停用的行, 所有者可以把它重新启用.
 
         Returns:
-            这个动作能看到的记录.
+            这个动作能看到的行.
 
         """
-        queryset = self.model._default_manager.all()
-        if self.action in WRITE_ACTIONS or not self.has_field("is_active"):
+        queryset = default_manager(self.model).all()
+        if self.action in WRITES or not any(f.name == "is_active" for f in options(self.model).concrete_fields):
             return queryset
         return queryset.filter(is_active=True)
 
-    def filter_queryset(self, queryset: QuerySet) -> QuerySet:
-        """路径里的参数, 再加 django-filter 和排序.
+    def perform_create(self, obj: Model) -> None:
+        """所有者取自登录的用户, 不取自请求体. 保存之前做 Django 的模型校验 (validate), perform_update 也一样."""
+        self.set_owner(obj)
+        validate(obj)
+        obj.save(force_insert=True)
 
-        Returns:
-            筛选和排序后的记录.
+    def perform_update(self, obj: Model) -> None:
+        """只保存改了的列 (update_fields), 保存一次. 覆盖了 save() 的模型也一样.
 
-        Raises:
-            HTTPException: 筛选值无效, 400.
-
+        覆盖的 save() 在 save() 里改了别的列时, 自己把它们加到 update_fields 再传给 super().save() (Django 的要求).
         """
-        if self.params:
-            queryset = queryset.filter(**self.params)
-        filterset_class = self.get_filterset_class()
-        # 请求里没有筛选参数时不建 filterset: 它每次要走一遍表单校验, 而多数列表请求不带筛选
-        if filterset_class is not None and any(name in self.request.query for name in filterset_class.base_filters):
-            filterset = filterset_class(data=self.request.query, queryset=queryset)
-            if not filterset.is_valid():
-                raise HTTPException(status_code=400, detail=filterset.errors.get_json_data())
-            queryset = filterset.qs
-        return queryset.order_by(*self.ordering) if self.ordering else queryset
-
-    def get_object(self) -> Model:
-        """取一个对象并检查对象权限.
-
-        Returns:
-            模型实例.
-
-        Raises:
-            HTTPException: 没有这个对象, 404.
-
-        """
-        obj = self.get_queryset().filter(**self.params).first()
-        if obj is None:
-            raise HTTPException(status_code=404, detail="未找到。")
-        self.check_object_permissions(obj)
-        return obj
+        validate(obj)
+        obj.save(update_fields=update_fields(obj, self.loaded))
 
     # 动作
-    def list(self) -> dict[str, Any]:
-        """一页: 这一页的行一条查询, 只读 serializer_class 的列; 总数一条查询.
+    def list(self, filters: FilterSchema | None = None) -> QuerySet:
+        """列表的行, 分页由 ninja 的 @paginate (Pagination) 做.
 
         Returns:
-            分页的响应.
-
-        Raises:
-            invalid_page: 页码无效, 或者超出最后一页, 404.
+            筛选和排序之后的行.
 
         """
-        queryset = self.filter_queryset(self.get_queryset())  # 筛选值无效时先报 400
-        page = Pagination(self.request)
-        if not page.valid:
-            raise invalid_page()
-        rows = queryset[page.offset : page.offset + page.size].values(*self.serializer_class.model_fields)
-        return page.page(queryset.count(), list(rows))
+        queryset = self.get_queryset().filter(**self.params)
+        if filters is not None:
+            queryset = filters.filter(queryset)
+        if self.ordering_fields:
+            queryset = queryset.order_by(*self.ordering_fields)
+        return queryset
 
     def retrieve(self) -> Model:
         return self.get_object()
 
     def create(self, data: BaseModel) -> Model:
-        obj = self.model(**data.model_dump())
-        try:
-            self.perform_create(obj)
-        except IntegrityError as exc:
-            if (error := conflict(self.model, exc)) is not None:
-                raise error from exc
-            raise
+        obj = self.model(**data.model_dump(exclude_unset=True))  # 没传的列: 模型的默认值, 或者数据库的 (db_default)
+        self.saving(self.perform_create, obj)
         return obj
 
-    def perform_create(self, obj: Model) -> None:
-        """所有者取自令牌, 不取自请求体."""
-        self.set_owner(obj)
-        obj.save(force_insert=True)
+    def update(self, data: BaseModel) -> Model:
+        """PUT: 没传的列是默认值; 只有数据库默认值 (db_default, 没有 default) 的列没传时保持原值.
 
-    def set_owner(self, obj: Model) -> None:
-        """所有者字段取自当前用户, 不取自请求体. 模型没有所有者字段时不读用户 (覆盖了 get_user 的类照旧调用它).
-
-        令牌有效, 用户却已删除或停用时是 401: 不用令牌里的 id 写入.
-
-        Raises:
-            not_a_user: 令牌里的用户已删除或停用, 401.
+        Returns:
+            修改后的对象.
 
         """
-        names = [name for name in OWNER_FIELDS if self.has_field(name)]
-        if not names and type(self).get_user is API.get_user:
-            return
-        user = self.get_user()
-        if user is None:  # 令牌里的用户已删除或停用, request.user 是 None
-            raise not_a_user()
-        if user.is_authenticated:
-            values = {"user_id": user.pk, "username": user.username, "user_avatar": getattr(user, "avatar", "")}
-            for name in names:
-                setattr(obj, name, values[name])
-
-    def update(self, data: BaseModel) -> Model:
-        return self.write(data.model_dump())
+        kept = {
+            f.name
+            for f in options(self.model).concrete_fields
+            if f.db_default is not NOT_PROVIDED and not f.has_default() and f.name not in data.model_fields_set
+        }
+        return self.write(data.model_dump(exclude=kept))
 
     def partial_update(self, data: BaseModel) -> Model:
         return self.write(data.model_dump(exclude_unset=True))
 
     def write(self, values: dict[str, Any]) -> Model:
         obj = self.get_object()
+        columns = options(self.model).concrete_fields
+        self.loaded = {f.name: deepcopy(getattr(obj, f.name)) for f in columns if f.name not in values}
         for name, value in values.items():
             setattr(obj, name, value)
-        try:
-            self.perform_update(obj)
-        except IntegrityError as exc:
-            if (error := conflict(self.model, exc)) is not None:
-                raise error from exc
-            raise
+        self.saving(self.perform_update, obj)
         return obj
 
-    def perform_update(self, obj: Model) -> None:
-        obj.save()
+    def saving(self, save: Callable[[Model], None], obj: Model) -> None:
+        """违反唯一约束是 409, 检查约束是 422 (见 violation). 写的库加入请求的事务 (endpoints.join), 失败时整个回滚.
+
+        Raises:
+            IntegrityError: 别的完整性错误, 照旧抛出.
+
+        """
+        join(router.db_for_write(self.model, instance=obj))
+        constraints(self.model)  # 先内省: 语句失败之后事务里不能再查询, 不用保存点
+        try:
+            save(obj)
+        except IntegrityError as exc:
+            if (error := violation(self.model, exc)) is not None:
+                raise error from exc
+            raise
+
+    def get_object(self) -> Model:
+        """取一个对象, 检查对象级权限.
+
+        Returns:
+            模型实例.
+
+        Raises:
+            NotFound: 没有这个对象 (404).
+
+        """
+        try:
+            obj = self.get_queryset().get(**self.params)
+        except ObjectDoesNotExist as exc:
+            msg = "未找到。"
+            raise NotFound(msg) from exc
+        if not all(permission.has_object_permission(self.request, self, obj) for permission in self.enforced):
+            deny(self.request)  # 未登录 401, 已登录 403
+        return obj
+
+    def set_owner(self, obj: Model) -> None:
+        """模型有所有者列时, 由当前用户 (auth.get_user) 填写. 令牌有效, 用户却已删除或停用时是 401."""
+        names = [f.name for f in options(self.model).concrete_fields if f.name in OWNER_FIELDS]
+        if not names:
+            return
+        user = get_user(self.request)
+        if user.is_authenticated:
+            values = {"user_id": user.pk, "username": user.get_username(), "user_avatar": getattr(user, "avatar", "")}
+            for name in names:
+                setattr(obj, name, values[name])
 
 
 class CreateAPI(API):

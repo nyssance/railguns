@@ -36,7 +36,6 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "django_ckeditor_5",
-    "freeman",
     "railguns",
     "tests.app",
 ]
@@ -75,3 +74,8 @@ CLOUD_STORAGE_REGION = "cn-test"
 CLOUD_STORAGE_ID = "test-id"
 CLOUD_STORAGE_SECRET = "test-secret"
 RAILGUNS_LOGIN_PROFILE = "tests.app.services.profile"
+
+# 第二个库: 测试时是 default 的测试库 (MIRROR), 不另建库. 默认没有模型路由到它, 见 tests.app.routers.
+# 不配连接池: Django 测试结束时只关 default 的连接池, 这个库的连接池会让删测试库等到超时
+DATABASES["other"] = {**DATABASES["default"], "OPTIONS": {}, "TEST": {"MIRROR": "default"}}
+DATABASE_ROUTERS = ["tests.app.routers.Router"]

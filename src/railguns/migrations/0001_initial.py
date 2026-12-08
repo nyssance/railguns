@@ -8,9 +8,9 @@ class Migration(migrations.Migration):
 
     initial = True
 
-    dependencies = []
+    dependencies = ()
 
-    operations = [
+    operations = (
         migrations.CreateModel(
             name="IdempotencyKey",
             fields=[
@@ -27,5 +27,5 @@ class Migration(migrations.Migration):
                     models.UniqueConstraint(fields=("user_id", "key"), name="railguns_idempotency_key_unique")
                 ]
             },
-        )
-    ]
+        ),
+    )

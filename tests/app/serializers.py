@@ -3,7 +3,6 @@ lazy from datetime import datetime
 from pydantic import BaseModel, computed_field
 
 from railguns.rest_framework.mixins import ImagesFieldMixin, TagsFieldMixin
-from railguns.rest_framework.pagination import Page
 lazy from railguns.rest_framework.serializers import ImageList
 
 
@@ -56,10 +55,12 @@ class Published(BaseModel):
     title: str
 
 
-class Profile(BaseModel):
-    """登录时附带的用户资料 (RAILGUNS_LOGIN_PROFILE)."""
+class Stamped(BaseModel):
+    """发布之后再由处理函数加上的戳: 幂等的接口存下的是处理函数最后的响应."""
 
-    username: str
+    id: int
+    title: str
+    stamp: str
 
 
 class Me(BaseModel):
@@ -69,30 +70,6 @@ class Me(BaseModel):
     username: str
 
 
-class PostSerializer(BaseModel):
-    """帖子的响应."""
-
-    id: int
-    title: str
-    kind: str
-    category_id: int
-
-
-class PostInput(BaseModel):
-    """帖子的请求体."""
-
-    title: str
-    category_id: int
-
-
-class Stamped(BaseModel):
-    """发布之后再由处理函数加上的戳: 幂等的接口存下的是处理函数最后的响应."""
-
-    id: int
-    title: str
-    stamp: str
-
-
 class Title(BaseModel):
     """一行标题."""
 
@@ -100,29 +77,13 @@ class Title(BaseModel):
     title: str
 
 
-class TitlePage(Page[Title]):
-    """业务接口自己分页."""
-
-
-class Done(BaseModel):
-    """完成."""
+class Checked(BaseModel):
+    """完成. 不叫 Done: railguns.auth 的登出已经有一个 Done, 接口定义里一个名字只能是一个类."""
 
     ok: bool
 
 
-class NoteSerializer(BaseModel):
-    """只有列, 没有计算字段."""
+class Profile(BaseModel):
+    """登录时附带的用户资料 (RAILGUNS_LOGIN_PROFILE)."""
 
-    id: int
-    created_time: datetime
-    updated_time: datetime
-    title: str
-    rank: int
-    is_active: bool
-    user_id: int
-
-
-class NoteInput(BaseModel):
-    """笔记的请求体."""
-
-    title: str
+    username: str

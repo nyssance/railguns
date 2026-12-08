@@ -7,6 +7,7 @@ from django.utils.translation import gettext_lazy as _
 
 from railguns.django.utils.translation import dj_gettext
 from railguns.django.utils.translation import format_gettext_lazy as _f
+lazy from railguns.endpoints import join  # 写的库加入请求的事务
 
 from .utils import db_master, generate_shard_id, get_user_id
 
@@ -100,6 +101,7 @@ class ShardModel(OwnerModel):
     def save(self, using: str | None = "default", *args: Any, **kwargs: Any) -> None:
         self.full_clean()
         self.pk = self.pk or generate_shard_id(self.user_id)
+        join(db_master(self.user_id))
         super().save(*args, using=db_master(self.user_id), **kwargs)
 
 
@@ -117,8 +119,11 @@ class ShardLCModel(OwnerModel):
     def save(self, using: str | None = "default", *args: Any, **kwargs: Any) -> None:
         self.full_clean()
         self.pk = self.pk or generate_shard_id(self.user_id)
+        join(db_master(self.user_id))
         super().save(*args, using=db_master(self.user_id), **kwargs)  # 保存第一份
         card_user_id = get_user_id(self.card_id)
         if db_master(card_user_id) != db_master(self.user_id):  # 保存第二份
-            self.is_origin = False
+            origin, self.is_origin = self.is_origin, False
+            join(db_master(card_user_id))
             super().save(*args, using=db_master(card_user_id), **kwargs)
+            self.is_origin = origin  # 对象还是第一份: 再保存 (比如只保存改了的列) 时不把 False 写进第一份

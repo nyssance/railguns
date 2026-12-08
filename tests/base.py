@@ -1,9 +1,8 @@
-"""测试的公共函数: 建用户, 登录, 拿 Bearer 头."""
+"""测试的公共函数: 建用户."""
 
 from typing import TypedDict, Unpack
 
 from django.contrib.auth.models import User
-lazy from freeman.testing import TestClient
 
 PASSWORD = "pw-123456"
 
@@ -23,25 +22,3 @@ def user(username: str, **fields: Unpack[Flags]) -> User:
 
     """
     return User.objects.create_user(username, password=PASSWORD, **fields)
-
-
-def login(client: TestClient, username: str) -> dict:
-    """用 PASSWORD 登录.
-
-    Returns:
-        登录接口返回的数据.
-
-    """
-    response = client.post("/api/v1/auth/login", json={"username": username, "password": PASSWORD})
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
-def bearer(client: TestClient, username: str) -> dict:
-    """登录拿访问令牌.
-
-    Returns:
-        带 Authorization 的请求头.
-
-    """
-    return {"Authorization": f"Bearer {login(client, username)["access"]}"}

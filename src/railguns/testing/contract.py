@@ -14,14 +14,22 @@ def type_name(annotation: object) -> str:
 
 
 def describe(serializer: type[BaseModel]) -> dict:
-    """一个模型的字段契约: 必须有什么, 可以有什么. 派生字段 (computed_field) 只出现在响应里, 标为 computed.
+    """一个模型的字段契约: 必须有什么, 可以有什么. 派生字段只出现在响应里, 标为 computed.
+
+    派生字段是 computed_field 和 ModelSchema 里由 resolve_<名字> 给值的字段.
+    required 和接口定义里的响应一样, 取自 serialization 的 JSON Schema: ModelSchema 的响应每个字段都是 required.
 
     Returns:
         {字段: {type, required, computed}}.
 
     """
+    required = set(serializer.model_json_schema(mode="serialization").get("required", ()))
     fields = {
-        info.alias or name: {"type": type_name(info.annotation), "required": info.is_required(), "computed": False}
+        (key := info.alias or name): {
+            "type": type_name(info.annotation),
+            "required": key in required,
+            "computed": callable(getattr(serializer, f"resolve_{name}", None)),
+        }
         for name, info in serializer.model_fields.items()
     }
     for name, info in serializer.model_computed_fields.items():

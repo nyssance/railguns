@@ -19,8 +19,10 @@ classifiers = [
 ]
 dependencies = [
   "django[argon2]>=6.1,<6.2",
-  "freeman>=0.1.1,<0.2",
+  "django-ninja>=1.8,<1.9",
+  "pyjwt>=2.15",  # 只签发和验证令牌, 登录的其余部分在 railguns.auth
   "pydantic>=2.11",
+  "granian>=2.8",  # 生产服务器, 启动命令见 README
   "inflection>=0.5.1",
   #
   "django-ckeditor-5>=0.2.20",
@@ -40,10 +42,6 @@ Documentation = "https://github.com/nyssance/railguns"
 Repository = "https://github.com/nyssance/railguns.git"
 Issues = "https://github.com/nyssance/railguns/issues"
 Changelog = "https://github.com/nyssance/railguns/blob/main/CHANGELOG.md"
-
-# freeman 0.1.1 还没有发布到 PyPI, 发布后删掉这一段
-[tool.uv.sources]
-freeman = { path = "../freeman" }
 
 [tool.isort]
 profile = "django"

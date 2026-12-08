@@ -1,4 +1,4 @@
-"""启动时的检查. 不符合约定就报错, manage.py check 和 runbolt 都不会通过.
+"""启动时的检查. 不符合约定就报错, manage.py check 和 runserver 都不会通过.
 
 - 数据库只能是 PostgreSQL.
 - 每个数据库都必须配连接池. 不配的话每个线程各占一个连接, 进程一多就超过数据库的上限.

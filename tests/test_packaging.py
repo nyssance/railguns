@@ -19,7 +19,6 @@ def test_the_wheel_has_the_migrations_and_the_commands() -> None:
         names = set(zipfile.ZipFile(wheel).namelist())
     expected = {
         "railguns/migrations/0001_initial.py",
-        "railguns/management/commands/openapi.py",
         "railguns/management/commands/clearidempotencykeys.py",
         "railguns/apps.py",
     }

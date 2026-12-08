@@ -12,9 +12,10 @@ class IdempotencyKey(models.Model):
 
     user_id = models.BigIntegerField()
     key = models.CharField(max_length=255)
-    fingerprint = models.CharField(max_length=64)  # 请求方法, 路径, 请求体的 SHA-256
+    fingerprint = models.CharField(max_length=64)  # 请求方法, 带查询参数的路径, 请求体的 SHA-256
     status_code = models.PositiveSmallIntegerField()
     body = models.BinaryField()
+    headers = models.JSONField(default=dict)  # {"headers": 响应头, "cookies": [Morsel.OutputString()]}
     created_time = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
@@ -32,3 +33,21 @@ class IdempotencyKey(models.Model):
 
         """
         return f"{self.user_id}:{self.key}"
+
+
+class RefreshToken(models.Model):
+    """一个还能用的刷新令牌 (见 railguns.auth). 刷新时删掉旧的写入新的, 登出时删掉; 过期的在这个用户下次登录时删掉."""
+
+    jti = models.CharField(max_length=64, unique=True)
+    user_id = models.BigIntegerField(db_index=True)
+    expiry = models.DateTimeField()
+    created_time = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        """用户和令牌 id.
+
+        Returns:
+            "user_id:jti".
+
+        """
+        return f"{self.user_id}:{self.jti}"

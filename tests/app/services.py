@@ -1,6 +1,7 @@
 """业务函数: 不碰 request, 出错抛 railguns 的业务异常."""
 
 from django.contrib.auth.models import AbstractUser
+lazy from django.db.models import QuerySet
 
 from railguns.rest_framework.errors import (
     BadGateway,
@@ -13,7 +14,7 @@ from railguns.rest_framework.errors import (
 lazy from railguns.rest_framework.actions import Actor
 
 from .models import Article
-from .serializers import Done, Me, Profile, Publish, Published
+from .serializers import Checked, Me, Profile, Publish, Published
 
 
 def profile(user: AbstractUser) -> Profile:
@@ -43,23 +44,22 @@ def whoami(actor: Actor) -> Me:
     return Me(user_id=actor.user_id, username=actor.user.get_username())
 
 
-def titles(actor: Actor, offset: int, size: int) -> tuple[int, list[dict]]:
-    queryset = Article.objects.filter(is_active=True).order_by("pk")
-    return queryset.count(), list(queryset.values("id", "title")[offset : offset + size])
+def titles() -> QuerySet:
+    return Article.objects.filter(is_active=True).order_by("pk").values("id", "title")
 
 
-def check_article(actor: Actor, pk: int) -> Done:
-    """full_clean() 的 ValidationError 不用转换, run 把它变成 400 带 fields.
+def check_article(pk: int) -> Checked:
+    """full_clean() 的 ValidationError 不用转换, 接口把它变成 400 带 fields.
 
     Returns:
         不出错时 ok.
 
     """
     Article(title="", score=0).full_clean(exclude=["user_id", "username"])
-    return Done(ok=True)
+    return Checked(ok=True)
 
 
-def upstream(actor: Actor, status: int) -> Done:
+def upstream(status: int) -> Checked:
     errors = {
         429: TooManyRequests("太频繁"),
         502: BadGateway("短信发送失败", code="sms_failed"),

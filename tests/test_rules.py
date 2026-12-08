@@ -1,7 +1,8 @@
-"""写死的约定: 数据库, 输入模型, 错误格式."""
+"""写死的约定: 数据库, 外键; 资源类的声明: 建类时检查和推导, 推导出的请求体, 部分更新和接口定义."""
 
-import re
+import json
 from contextlib import contextmanager
+from typing import get_args
 lazy from collections.abc import Generator
 
 import pytest
@@ -10,11 +11,12 @@ from django.contrib.auth.models import AbstractUser
 from django.core.checks import run_checks
 from django.core.exceptions import ImproperlyConfigured
 from django.db import models
-from django.test import override_settings
+from django.test import Client, override_settings
 from django.test.utils import isolate_apps
-from pydantic import BaseModel
+from ninja.pagination import paginate
+from pydantic import computed_field
 lazy from django.apps.registry import Apps
-lazy from freeman.testing import TestClient
+lazy from django.http import HttpRequest
 lazy from pytest_django import Settings
 
 from railguns.checks import (
@@ -25,22 +27,15 @@ from railguns.checks import (
     relation_errors,
     relations,
 )
-from railguns.rest_framework.api import API
+from railguns.endpoints import API
 from railguns.rest_framework.generics import ListAPI, ListCreateAPI, RetrieveUpdateAPI
-lazy from railguns.rest_framework import generics
+from railguns.schemas import ModelSchema, Schema
 
+from .app.endpoints import ArticleDetail, ArticleList, ArticleOut, DraftCreate, NoteList, ScoreList
 from .app.models import Article, Post
-from .app.serializers import ArticleInput, ArticleSerializer, PostSerializer
-from .base import bearer, user
+from .app.serializers import Title as AppTitle
 
 POSTGRES = {"ENGINE": "django.db.backends.postgresql", "OPTIONS": {"pool": True}}
-
-
-class Brief(BaseModel):
-    """嵌套在资源里的模型: 不是列."""
-
-    id: int
-    name: str
 
 
 # 数据库
@@ -64,7 +59,9 @@ def test_every_database_is_checked() -> None:
 
 
 def test_the_project_passes() -> None:
-    assert [message for message in run_checks() if message.id and message.id.startswith("railguns.")] == []
+    """只有测试的第二个库没配连接池, 是故意的 (见 tests/settings.py)."""
+    messages = [message for message in run_checks() if message.id and message.id.startswith("railguns.")]
+    assert [message.msg for message in messages] == ["数据库 'other' 没有配连接池."]
 
 
 # railguns.E003: 项目的模型不用外键. 模型定义在隔离的注册表里, 不建表.
@@ -207,7 +204,6 @@ def test_only_project_apps_are_checked() -> None:
         "django.contrib.messages": False,
         "django.contrib.staticfiles": False,
         "django_ckeditor_5": False,
-        "freeman": False,
         "railguns": True,
         "tests.app": True,
     }
@@ -216,183 +212,344 @@ def test_only_project_apps_are_checked() -> None:
     assert relations([apps.get_app_config("auth")]) == []
 
 
-# 资源类的声明, 启动时检查
+# 写错的声明在建类时报错
 
 
-def register(view: type[generics.API]) -> None:
-    API().viewset("/things")(view)
+def test_neither_model_nor_schema() -> None:
+    with pytest.raises(ImproperlyConfigured, match="必须声明 model"):
+        type("Things", (ListAPI,), {"__module__": __name__})
 
 
-def refused(fields: dict, message: str) -> None:
-    serializer = type("Shape", (BaseModel,), {"__annotations__": fields})
-    with pytest.raises(ImproperlyConfigured, match=re.escape(message)):
-        register(type("Things", (ListAPI,), {"model": Post, "serializer_class": serializer}))
+def test_fields_and_exclude_together() -> None:
+    with pytest.raises(ImproperlyConfigured, match="fields 和 exclude 只能写一个"):
+        type("Things", (ListAPI,), {"model": Article, "fields": ("id",), "exclude": ("score",), "__module__": __name__})
 
 
-def test_write_needs_an_input_class() -> None:
-    class Things(ListCreateAPI):
-        model = Article
-        serializer_class = ArticleSerializer
-
-    with pytest.raises(ImproperlyConfigured, match="必须声明 input_class"):
-        register(Things)
+@pytest.mark.parametrize("attribute", ["fields", "exclude", "read_only_fields", "filter_fields", "ordering_fields"])
+def test_an_unknown_name(attribute: str) -> None:
+    with pytest.raises(ImproperlyConfigured, match="nickname 不是 Article 的列"):
+        type("Things", (ListCreateAPI,), {"model": Article, attribute: ("nickname",), "__module__": __name__})
 
 
-@pytest.mark.parametrize("name", ["id", "user_id", "username"])
-def test_input_cannot_hold_the_key_or_the_owner(name: str) -> None:
-    fields = {"__annotations__": {"title": str, name: int}}
-
-    class Things(RetrieveUpdateAPI):
-        model = Article
-        serializer_class = ArticleSerializer
-        input_class = type("Input", (BaseModel,), fields)
-
-    with pytest.raises(ImproperlyConfigured, match="不能有主键和所有者字段"):
-        register(Things)
+def test_an_unknown_name_in_descending_ordering() -> None:
+    with pytest.raises(ImproperlyConfigured, match="nickname 不是 Article 的列"):
+        type("Things", (ListAPI,), {"model": Article, "ordering_fields": ("-nickname",), "__module__": __name__})
 
 
-def test_input_fields_must_be_model_fields() -> None:
-    class Input(BaseModel):
-        title: str
-        nickname: str = ""
-
-    class Things(RetrieveUpdateAPI):
-        model = Article
-        serializer_class = ArticleSerializer
-        input_class = Input
-
-    with pytest.raises(ImproperlyConfigured, match="不是 Article 的字段"):
-        register(Things)
-
-
-def test_serializer_must_be_pydantic() -> None:
-    class Things(ListAPI):
-        model = Article
-        serializer_class = dict
-
-    with pytest.raises(ImproperlyConfigured, match="必须是 Pydantic 模型"):
-        register(Things)
-
-
-def test_a_field_must_be_a_column() -> None:
-    refused({"id": int, "nickname": str}, "nickname 不是 Post 的列. 字段只能是列, 或者计算字段")
-    refused({"id": int, "pk": int}, "pk 不是 Post 的列")  # 模型上的属性也不行: 列表读不到它
+def test_a_property_is_not_a_column() -> None:
+    """模型之间不用外键, 测试模型里没有关联字段; 模型上的属性 (pk) 同样不是列."""
+    with pytest.raises(ImproperlyConfigured, match="pk 不是 Post 的列"):
+        type("Things", (ListAPI,), {"model": Post, "filter_fields": ("pk",), "__module__": __name__})
 
 
 @pytest.mark.parametrize(
-    "fields",
-    [{"id": int, "category": Brief}, {"id": int, "category": Brief | None}, {"id": int, "comments": list[Brief]}],
+    ("entry", "message"),
+    [
+        ("score=DateTime", "score 是 IntegerField, 写 score=Number"),
+        ("created_time=Date", "created_time 是 DateTimeField, 写 created_time=DateTime"),
+        ("title=Number", "title 是 CharField, 不能做范围筛选"),
+        ("score=Between", "写 score=Number"),
+        ("nickname=Number", "nickname 不是 Article 的列"),
+    ],
 )
-def test_a_nested_model_is_not_a_column(fields: dict) -> None:
-    """模型之间不用外键: 类型是 Pydantic 模型或 list[Model] 的字段不是列, 启动报错."""
-    refused(fields, "的类型是 Pydantic 模型, 它不是 Post 的列. 模型之间不用外键")
+def test_a_range_must_fit_the_column(entry: str, message: str) -> None:
+    with pytest.raises(ImproperlyConfigured, match=message):
+        type("Things", (ListAPI,), {"model": Article, "filter_fields": (entry,), "__module__": __name__})
 
 
-def test_columns_and_computed_fields_pass() -> None:
-    class Things(ListAPI):
-        model = Post
-        serializer_class = PostSerializer
+def test_a_date_range() -> None:
+    with isolate_apps("tests.app"):
 
-    register(Things)
-    register(type("More", (ListAPI,), {"model": Article, "serializer_class": ArticleSerializer}))
+        class Event(models.Model):
+            day = models.DateField()
 
+            class Meta:
+                app_label = "app"
 
-def test_a_read_only_class_needs_no_input_class() -> None:
-    class Things(ListAPI):
-        model = Article
-        serializer_class = ArticleSerializer
+            def __str__(self) -> str:
+                return str(self.day)
 
-    register(Things)
-
-
-def test_the_error_format_is_fixed() -> None:
-    with pytest.raises(TypeError, match="错误格式是固定的"):
-        API(error_formatter=lambda *_: None)
-
-
-def test_partial_input_keeps_the_fields_and_makes_them_optional() -> None:
-    class Things(RetrieveUpdateAPI):
-        model = Article
-        serializer_class = ArticleSerializer
-        input_class = ArticleInput
-
-    partial = Things.partial_input()
-    assert set(partial.model_fields) == set(ArticleInput.model_fields)
-    assert partial().model_dump(exclude_unset=True) == {}
-    assert partial(title="x").model_dump(exclude_unset=True) == {"title": "x"}
-
-
-# 每一层的错误都是 {"code", "detail"}, 字段错误再加 "fields".
-
-
-def test_refused_by_the_guard(client: TestClient) -> None:
-    response = client.post("/articles", json={"title": "x"})
-    assert response.status_code == 401
-    assert set(response.json()) == {"code", "detail"}
-    assert response.json()["code"] == "not_authenticated"
-
-
-def test_no_route(client: TestClient) -> None:
-    response = client.get("/nowhere")
-    assert (response.status_code, response.json()["code"]) == (404, "not_found")
-
-
-def test_a_path_parameter_of_the_wrong_type(client: TestClient) -> None:
-    response = client.get("/articles/abc")
-    assert response.status_code == 422
-    assert response.json()["fields"][0]["loc"] == ["path", "pk"]
-
-
-def test_a_body_that_does_not_validate_lists_every_field(client: TestClient) -> None:
-    user("amy")
-    response = client.post("/articles", json={"score": "many", "is_active": "maybe"}, headers=bearer(client, "amy"))
-    assert response.status_code == 422
-    data = response.json()
-    assert data["code"] == "validation"
-    assert {tuple(field["loc"]) for field in data["fields"]} == {
-        ("body", "title"),
-        ("body", "score"),
-        ("body", "is_active"),
+        events = type("Events", (ListAPI,), {"model": Event, "filter_fields": ("day=Date",), "__module__": __name__})
+    [filters] = events.query
+    fields = get_args(filters.annotation)[0].model_fields
+    assert {name: info.metadata[-1].q for name, info in fields.items()} == {
+        "day_after": "day__gte",
+        "day_before": "day__lte",
     }
 
 
-def test_a_missing_object(client: TestClient) -> None:
-    response = client.get("/articles/99999")
-    assert response.status_code == 404
-    assert set(response.json()) == {"code", "detail"}
+def test_a_path_parameter_must_be_a_column() -> None:
+    things = type("Things", (ListAPI,), {"model": Post, "__module__": __name__})
+    with pytest.raises(ImproperlyConfigured, match="owner_id 不是 Post 的列"):
+        things.as_view("list", "/users/{owner_id}/posts")
 
 
-def test_a_business_error_names_its_code(client: TestClient) -> None:
-    amy = user("amy")
-    article = Article.objects.create(user_id=amy.pk, username="amy", title="t")
-    response = client.post(f"/articles/{article.pk}/publish", json={"title": "dup"}, headers=bearer(client, "amy"))
-    assert response.status_code == 409
-    assert response.json() == {"code": "published", "detail": "已经发布过"}
+def test_schema_must_be_a_model_schema_and_selects_its_own_fields() -> None:
+    with pytest.raises(ImproperlyConfigured, match=r"必须是 railguns\.schemas\.ModelSchema"):
+        type("Things", (ListAPI,), {"schema": dict, "__module__": __name__})
+    with pytest.raises(ImproperlyConfigured, match="不再写 fields 和 exclude"):
+        type("Things", (ListAPI,), {"schema": ArticleOut, "fields": ("id",), "__module__": __name__})
 
 
-def test_an_unhandled_error_does_not_leak(client: TestClient) -> None:
-    response = client.get("/broken/articles")
-    assert response.status_code == 500
-    assert response.json()["code"] == "internal_error"
-    assert "resource view failed" not in response.text
+def test_nothing_writable() -> None:
+    with pytest.raises(ImproperlyConfigured, match="没有可以写的列"):
+        type("Things", (ListCreateAPI,), {"model": Article, "fields": ("id", "user_id"), "__module__": __name__})
 
 
-# 写的响应
+# 推导
 
 
-def test_create_answers_201_with_the_object(client: TestClient) -> None:
-    user("amy")
-    response = client.post("/articles", json={"title": "new", "tags": "a#b"}, headers=bearer(client, "amy"))
-    assert response.status_code == 201, response.text
-    data = response.json()
-    assert (data["title"], data["username"], data["tag_list"]) == ("new", "amy", ["a", "b"])
-    assert data["created_time"]
+def test_zero_config_output_drops_the_default_columns() -> None:
+    assert list(NoteList.output.model_fields) == ["id", "created_time", "user_id", "title", "rank"]
+    assert "updated_time" not in DraftCreate.output.model_fields
+    assert "is_active" not in DraftCreate.output.model_fields
 
 
-def test_put_replaces_every_writable_field(client: TestClient) -> None:
-    amy = user("amy")
-    article = Article.objects.create(user_id=amy.pk, username="amy", title="old", summary="keep?", score=5)
-    response = client.put(f"/articles/{article.pk}", json={"title": "new"}, headers=bearer(client, "amy"))
-    assert response.status_code == 200, response.text
-    article.refresh_from_db()
-    assert (article.title, article.summary, article.score) == ("new", "", 0)
+def test_the_input_excludes_key_owner_auto_read_only_and_computed() -> None:
+    assert list(ArticleList.input.model_fields) == ["is_active", "title", "summary", "images", "tags", "score"]
+    assert list(DraftCreate.input.model_fields) == ["title", "summary", "images", "tags", "score"]
+    assert list(ScoreList.input.model_fields) == ["title"]  # score 是 read_only_fields
+    assert list(NoteList.input.model_fields) == ["title", "rank"]  # user_id 是所有者; rank 可以不传 (db_default)
+
+
+def test_the_same_declaration_shares_one_schema() -> None:
+    assert ArticleDetail.input is ArticleList.input
+    assert ArticleList.input.__name__ == "ArticleInput"
+    assert DraftCreate.input.__name__ == "DraftInput"  # 字段不同, 换一个名字
+    again = type("Again", (ListAPI,), {"model": Article, "__module__": __name__})
+    assert again.output is DraftCreate.output
+
+
+def test_extra_fields_of_a_schema() -> None:
+    class Out(ModelSchema):
+        excerpt: str
+
+        class Meta:
+            model = Article
+            fields = ("id", "summary")
+
+        @staticmethod
+        def resolve_excerpt(obj: Article) -> str:
+            return obj.summary[:3]
+
+    row = Out.model_validate(Article(pk=1, summary="abcdef")).model_dump()
+    assert row == {"excerpt": "abc", "id": 1, "summary": "abcdef"}
+    things = type("Excerpts", (ListCreateAPI,), {"schema": Out, "__module__": __name__})
+    assert list(things.input.model_fields) == ["summary"]  # excerpt 不是列, 不在请求体里
+
+
+def test_partial_input_keeps_the_fields_and_the_constraints() -> None:
+    partial = ArticleDetail.partial()
+    assert partial is ArticleDetail.partial()
+    assert set(partial.model_fields) == set(ArticleDetail.input.model_fields)
+    assert partial().model_dump(exclude_unset=True) == {}
+    assert partial.model_validate({"title": "x"}).model_dump(exclude_unset=True) == {"title": "x"}
+    assert partial.model_json_schema()["properties"]["title"]["maxLength"] == 255
+    assert "required" not in partial.model_json_schema()
+
+
+def test_a_choice_column_in_the_input() -> None:
+    things = type("PostDetail", (RetrieveUpdateAPI,), {"model": Post, "__module__": __name__})
+    assert list(things.input.model_fields) == ["title", "kind", "category_id"]
+
+
+# 接口定义
+
+
+@pytest.fixture
+def document() -> dict:
+    """接口定义.
+
+    Returns:
+        OpenAPI 文档.
+
+    """
+    return json.loads(Client().get("/openapi.json").content)
+
+
+def body_ref(operation: dict) -> str:
+    assert operation["requestBody"]["required"] is True
+    return operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+
+
+def response_ref(operation: dict, status: str) -> str:
+    assert list(operation["responses"]) == [status]
+    return operation["responses"][status]["content"]["application/json"]["schema"]["$ref"]
+
+
+def test_write_operations(document: dict) -> None:
+    paths = document["paths"]
+    create = paths["/articles"]["post"]
+    assert (create["operationId"], body_ref(create)) == ("article_create", "#/components/schemas/ArticleInput")
+    assert response_ref(create, "201") == "#/components/schemas/ArticleOut"
+    update = paths["/articles/{pk}"]["put"]
+    assert (update["operationId"], body_ref(update)) == ("article_update", "#/components/schemas/ArticleInput")
+    assert response_ref(update, "200") == "#/components/schemas/ArticleOut"
+    patch = paths["/articles/{pk}"]["patch"]
+    assert (patch["operationId"], body_ref(patch)) == (
+        "article_partial_update",
+        "#/components/schemas/ArticleInputPartial",
+    )
+    assert body_ref(paths["/drafts"]["post"]) == "#/components/schemas/DraftInput"
+    assert paths["/drafts"]["post"]["operationId"] == "draft_create"
+    for operation in (create, update, patch):
+        assert operation["security"] == [{"AccessToken": []}]
+
+
+def test_a_zero_config_endpoint(document: dict) -> None:
+    paths, schemas = document["paths"], document["components"]["schemas"]
+    listing = paths["/notes"]["get"]
+    assert response_ref(listing, "200") == "#/components/schemas/NotePage"
+    assert {item["name"] for item in listing["parameters"]} == {"page", "page_size"}
+    assert body_ref(paths["/notes"]["post"]) == "#/components/schemas/NoteInput"
+    assert response_ref(paths["/notes/{pk}"]["get"], "200") == "#/components/schemas/Note"
+    assert list(schemas["Note"]["properties"]) == ["id", "created_time", "user_id", "title", "rank"]
+    assert schemas["NoteInput"]["properties"] == {
+        "title": {"maxLength": 100, "title": "Title", "type": "string"},
+        "rank": {
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "title": "Rank",
+            "type": "integer",
+        },  # 没有 default: 不传时是数据库的默认值
+    }
+    assert schemas["NoteInput"]["required"] == ["title"]
+
+
+def test_ordering_is_not_a_parameter(document: dict) -> None:
+    parameters = document["paths"]["/readonly/articles"]["get"]["parameters"]
+    assert {item["name"] for item in parameters} == {"page", "page_size"}
+
+
+def test_input_schemas_come_from_the_model(document: dict) -> None:
+    schemas = document["components"]["schemas"]
+    article = schemas["ArticleInput"]
+    assert article["required"] == ["title"]
+    assert article["properties"] == {
+        "title": {"maxLength": 255, "title": "Title", "type": "string"},
+        "summary": {"default": "", "maxLength": 2000, "title": "Summary", "type": "string"},
+        "images": {"default": "", "maxLength": 2000, "title": "Images", "type": "string"},
+        "tags": {"default": "", "maxLength": 255, "title": "Tags", "type": "string"},
+        "score": {"default": 0, "maximum": 2147483647, "minimum": -2147483648, "title": "Score", "type": "integer"},
+        "is_active": {"default": True, "title": "Is Active", "type": "boolean"},
+    }
+    assert schemas["PostInput"]["properties"]["kind"] == {
+        "default": "news",
+        "enum": ["news", "note"],
+        "maxLength": 10,
+        "title": "Kind",
+        "type": "string",
+    }
+    assert schemas["PostInput"]["required"] == ["title", "category_id"]
+    assert schemas["PostInput"]["properties"]["category_id"] == {  # PositiveBigIntegerField: >= 0
+        "maximum": 9223372036854775807,
+        "minimum": 0,
+        "title": "Category Id",
+        "type": "integer",
+    }
+    assert "required" not in schemas["ArticleInputPartial"]
+
+
+def test_no_field_of_a_non_null_column_is_nullable(document: dict) -> None:
+    """测试应用的模型都没有 null=True 的列: 请求体和响应里没有一个字段可以是 null."""
+    schemas = document["components"]["schemas"]
+    for name in ("ArticleInput", "ArticleInputPartial", "PostInput", "NoteInput", "ArticleOut", "Note", "Article"):
+        for field, schema in schemas[name]["properties"].items():
+            assert "anyOf" not in schema, (name, field)
+            assert schema.get("type") != "null", (name, field)
+
+
+# 接口定义里的名字: 同名的不同声明不会互相覆盖
+
+
+def test_same_named_models_of_two_apps_both_appear_in_the_document() -> None:
+    """railguns 应用里也有一个 Note, 资源类也叫 NoteList: 它的模型叫 RailgunsNote, 和测试应用的 Note 都在接口定义里."""
+    with isolated("railguns"):
+
+        class Note(models.Model):
+            body = models.TextField()
+
+            class Meta:
+                app_label = "railguns"
+
+        other = type("NoteList", (ListCreateAPI,), {"model": Note, "__module__": __name__})
+    api = API(urls_namespace="same-named")
+    api.viewset("/notes")(NoteList)
+    api.viewset("/other/notes")(other)
+    document = json.loads(json.dumps(api.get_openapi_schema(path_prefix="")))
+    schemas, paths = document["components"]["schemas"], document["paths"]
+    assert (other.output.__name__, other.input.__name__) == ("RailgunsNote", "RailgunsNoteInput")
+    assert list(schemas["Note"]["properties"]) == ["id", "created_time", "user_id", "title", "rank"]
+    assert list(schemas["RailgunsNote"]["properties"]) == ["id", "body"]
+    assert list(schemas["RailgunsNoteInput"]["properties"]) == ["body"]
+    listing = paths["/other/notes"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert listing == {"$ref": "#/components/schemas/RailgunsNotePage"}
+    assert schemas["RailgunsNotePage"]["properties"]["results"]["items"] == {
+        "$ref": "#/components/schemas/RailgunsNote"
+    }
+    assert schemas["NotePage"]["properties"]["results"]["items"] == {"$ref": "#/components/schemas/Note"}
+    body = paths["/other/notes"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    assert body == {"$ref": "#/components/schemas/RailgunsNoteInput"}
+
+
+def test_two_schema_classes_with_one_name_fail_at_startup() -> None:
+    """开发者写的两个不同的 Title: ninja 会让后一个悄悄覆盖前一个, 所以启动 (api.urls) 就报错, 报出两个类."""
+    title = type("Title", (Schema,), {"__module__": __name__, "__annotations__": {"size": int}})
+    api = API(urls_namespace="same-named-classes")
+
+    @api.get("/sizes", response=list[title])
+    @paginate
+    def sizes(request: HttpRequest) -> list:
+        return []
+
+    api.get("/titles", response=list[AppTitle])(paginate(titles))
+    with pytest.raises(ImproperlyConfigured, match=r"tests\.(test_rules|app\.serializers)\.Title 和 tests\.\S+\.Title"):
+        _ = api.urls
+
+
+def titles(request: HttpRequest) -> list:
+    return []
+
+
+def test_same_named_classes_nested_in_differently_named_schemas_fail_at_startup() -> None:
+    """Title 在 Shelf 和 Rack 的字段里, 一个是返回类型, 一个是显式传的 response=."""
+    title = type("Title", (Schema,), {"__module__": __name__, "__annotations__": {"size": int}})
+    shelf = type("Shelf", (Schema,), {"__module__": __name__, "__annotations__": {"titles": list[title]}})
+    rack = type("Rack", (Schema,), {"__module__": __name__, "__annotations__": {"top": AppTitle | None}})
+    api = API(urls_namespace="same-named-nested")
+
+    @api.get("/shelf", response=shelf)
+    def shelf_view(request: HttpRequest) -> object:
+        return shelf(titles=[])
+
+    api.get("/rack", response={200: rack}, operation_id="rack")(plain)
+    with pytest.raises(ImproperlyConfigured, match=r"Title 和 .*Title.*同名 \(Title\)"):
+        _ = api.urls
+    alone = API(urls_namespace="same-named-alone")
+    alone.get("/shelf", response=shelf)(shelf_view)
+    assert alone.urls  # 只有一个 Title 时照常
+
+
+def test_same_named_classes_returned_by_computed_fields_fail_at_startup() -> None:
+    """Title 是 Shelf 的计算字段 (computed_field) 返回的类, 另一个 Title 是别的接口的返回类型."""
+    title = type("Title", (Schema,), {"__module__": __name__, "__annotations__": {"size": int}})
+
+    class Shelf(Schema):
+        @computed_field(return_type=title)
+        @property
+        def top(self) -> object:
+            return title(size=1)
+
+    api = API(urls_namespace="same-named-computed")
+
+    @api.get("/shelf", response=Shelf)
+    def shelf_view(request: HttpRequest) -> Shelf:
+        return Shelf()
+
+    api.get("/titles", response=list[AppTitle])(paginate(titles))
+    with pytest.raises(ImproperlyConfigured, match=r"Title 和 .*Title.*同名 \(Title\)"):
+        _ = api.urls
+
+
+def plain(request: HttpRequest) -> dict:
+    return {}

@@ -64,4 +64,6 @@ class LoudArticle(Article):
         update_fields: Iterable[str] | None = None,
     ) -> None:
         self.summary = "saved"
+        if update_fields is not None:  # Django 的要求: save() 改了的列加到 update_fields
+            update_fields = {"summary"}.union(update_fields)
         super().save(force_insert=force_insert, force_update=force_update, using=using, update_fields=update_fields)
